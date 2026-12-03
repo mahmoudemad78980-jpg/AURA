@@ -1,103 +1,56 @@
-/* ================================================================
-   sw.js — Service Worker لمسرح الترددات المخفية
-   · تخزين الملفات مسبقاً (pre-cache) وتشغيل التطبيق دون إنترنت
-   · استراتيجية: الكاش أولاً ثم الشبكة (Cache-First) مع تحديث خلفي
-   · تنظيف الإصدارات القديمة عند التفعيل
-   ================================================================ */
-"use strict";
+/* ===== AURA — عامل الخدمة للعمل بدون إنترنت ===== */
+const VERSION = "aura-v1.0.0";
+const CACHE_NAME = `aura-cache-${VERSION}`;
+const ASSETS = ["./", "./index.html", "./manifest.json", "./icon.svg", "./icon-192.png", "./icon-512.png"];
 
-const VERSION = "hft-v1.18.0";
-const CACHE_NAME = `hft-cache-${VERSION}`;
-
-const PRECACHE_URLS = [
-  "./",
-  "./index.html",
-  "./manifest.json",
-];
-
-/* ---------- التثبيت: تخزين كل الملفات ---------- */
-self.addEventListener("install", (event) => {
-  event.waitUntil(
-    caches.open(CACHE_NAME).then(async (cache) => {
-      // addAll يفشل كلياً إن فشل ملف واحد → نضيف كل ملف على حدة
-      await Promise.all(
-        PRECACHE_URLS.map(async (url) => {
-          try {
-            const res = await fetch(url, { cache: "reload" });
-            if (res && (res.ok || res.type === "opaque")) await cache.put(url, res);
-          } catch (e) {
-            console.warn("[SW] تعذّر تخزين:", url, e);
-          }
-        })
-      );
-      await self.skipWaiting();
-    })
+self.addEventListener("install", (e) => {
+  self.skipWaiting();
+  e.waitUntil(
+    caches.open(CACHE_NAME)
+      .then((c) => Promise.all(ASSETS.map((u) => c.add(u).catch(() => null))))
+      .then(() => self.clients.claim())
   );
 });
 
-/* ---------- التفعيل: حذف الكاش القديم ---------- */
-self.addEventListener("activate", (event) => {
-  event.waitUntil(
-    (async () => {
-      const keys = await caches.keys();
-      await Promise.all(
-        keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))
-      );
-      await self.clients.claim();
-    })()
+self.addEventListener("activate", (e) => {
+  e.waitUntil(
+    caches.keys()
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))))
+      .then(() => self.clients.claim())
   );
 });
 
-/* ---------- الجلب: الكاش أولاً + تحديث في الخلفية ---------- */
-self.addEventListener("fetch", (event) => {
-  const req = event.request;
+self.addEventListener("fetch", (e) => {
+  const req = e.request;
   if (req.method !== "GET") return;
-
   const url = new URL(req.url);
-  if (url.origin !== self.location.origin) return; // نتجاوز المصادر الخارجية
+  if (url.origin !== location.origin) return;
 
-  // التنقل بين الصفحات: نخدم index.html من الكاش فوراً (Offline-first)
   if (req.mode === "navigate") {
-    event.respondWith(
-      (async () => {
-        try {
-          const fresh = await fetch(req);
-          const cache = await caches.open(CACHE_NAME);
-          cache.put("./index.html", fresh.clone());
-          return fresh;
-        } catch (e) {
-          const cached = await caches.match("./index.html", { ignoreSearch: true });
-          return cached || new Response("غير متصل", { status: 503 });
-        }
-      })()
+    e.respondWith(
+      fetch(req)
+        .then((res) => {
+          const copy = res.clone();
+          caches.open(CACHE_NAME).then((c) => c.put("./index.html", copy));
+          return res;
+        })
+        .catch(() => caches.match("./index.html").then((r) => r || caches.match("./")))
     );
     return;
   }
 
-  event.respondWith(
-    (async () => {
-      const cached = await caches.match(req, { ignoreSearch: true });
-      const network = fetch(req)
+  e.respondWith(
+    caches.match(req).then((cached) => {
+      const net = fetch(req)
         .then((res) => {
-          if (res && res.ok && res.type === "basic") {
+          if (res && res.status === 200 && res.type === "basic"){
             const copy = res.clone();
             caches.open(CACHE_NAME).then((c) => c.put(req, copy));
           }
           return res;
         })
-        .catch(() => null);
-
-      if (cached) {
-        network; // تحديث الكاش في الخلفية
-        return cached;
-      }
-      const fresh = await network;
-      return fresh || new Response("", { status: 504 });
-    })()
+        .catch(() => cached);
+      return cached || net;
+    })
   );
-});
-
-/* ---------- رسالة من الصفحة: "تفعيل التحديث" ---------- */
-self.addEventListener("message", (event) => {
-  if (event.data === "SKIP_WAITING") self.skipWaiting();
 });
